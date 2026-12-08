@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import logging
 import os
 import stat
@@ -7,7 +8,11 @@ import stat
 import pytest
 from cryptography.fernet import Fernet
 
-from backend.security import SecretRedactionFilter, redact_secrets
+from backend.security import (
+    SecretRedactionFilter,
+    install_secret_redaction,
+    redact_secrets,
+)
 from backend.store.backends.sqlite import SQLiteStore
 from backend.store.crypto import (
     CredentialConfigurationError,
@@ -225,6 +230,47 @@ def test_backend_logging_pipeline_redacts_combined_message_and_arguments(caplog)
     assert "log-callback-sentinel" not in caplog.text
 
 
+def test_installed_logging_redacts_extra_in_emitted_output(monkeypatch):
+    logger = logging.getLogger("backend.services.connection_auth")
+    output = io.StringIO()
+    handler = logging.StreamHandler(output)
+    handler.setFormatter(logging.Formatter("%(message)s %(metadata)s %(factory_note)s"))
+    metadata = {"token": "extra-field-sentinel", "status": 429}
+    previous_factory = logging.getLogRecordFactory()
+    factory_calls = []
+
+    def factory(*args, **kwargs):
+        factory_calls.append(args[0])
+        record = logging.LogRecord(*args, **kwargs)
+        record.factory_note = "custom factory"
+        return record
+
+    monkeypatch.setattr(logger, "handlers", [handler])
+    monkeypatch.setattr(logger, "propagate", False)
+    monkeypatch.setattr(logger, "level", logging.INFO)
+    logging.setLogRecordFactory(factory)
+    try:
+        install_secret_redaction()
+        installed_factory = logging.getLogRecordFactory()
+        installed_make_record = logging.Logger.makeRecord
+        install_secret_redaction()
+        assert logging.getLogRecordFactory() is installed_factory
+        assert logging.Logger.makeRecord is installed_make_record
+
+        logger.info("diagnostic %d", 429, extra={"metadata": metadata})
+    finally:
+        logging.setLogRecordFactory(previous_factory)
+        handler.close()
+
+    line = output.getvalue()
+    assert "extra-field-sentinel" not in line
+    assert "diagnostic 429" in line
+    assert "{'token': '[REDACTED]', 'status': 429}" in line
+    assert "custom factory" in line
+    assert factory_calls == [logger.name]
+    assert metadata == {"token": "extra-field-sentinel", "status": 429}
+
+
 def test_uvicorn_access_formatter_keeps_status_and_masks_query():
     from uvicorn.logging import AccessFormatter
 
@@ -234,12 +280,15 @@ def test_uvicorn_access_formatter_keeps_status_and_masks_query():
         '%s - "%s %s HTTP/%s" %d',
         ("127.0.0.1:1234", "POST", "/auth/openai/status?%63ode=access-sentinel", "1.1", 200),
         None,
+        extra={"metadata": {"token": "access-extra-sentinel", "status": 200}},
     )
     formatter = AccessFormatter(
-        fmt='%(client_addr)s - "%(request_line)s" %(status_code)s',
+        fmt='%(client_addr)s - "%(request_line)s" %(status_code)s %(metadata)s',
         use_colors=False,
     )
     line = formatter.format(record)
     assert "/auth/openai/status?[REDACTED]" in line
     assert "200 OK" in line
     assert "access-sentinel" not in line
+    assert "access-extra-sentinel" not in line
+    assert "{'token': '[REDACTED]', 'status': 200}" in line

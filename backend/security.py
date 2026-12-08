@@ -6,13 +6,14 @@ import logging
 
 from anvil_safe_errors.compat import redact_secrets
 from anvil_safe_errors.logging import SecretRedactionFilter
-from anvil_safe_errors.redaction import redact_text
+from anvil_safe_errors.redaction import redact_payload, redact_text
 
 __all__ = ["SecretRedactionFilter", "install_secret_redaction", "redact_secrets"]
 
 
 def install_secret_redaction() -> None:
-    """Sanitize log message templates and arguments before records reach handlers."""
+    """Sanitize each record before it reaches logging handlers."""
+    _install_extra_redaction()
     current_factory = logging.getLogRecordFactory()
     if getattr(current_factory, "_bloghub_redacts_secrets", False):
         return
@@ -33,3 +34,26 @@ def install_secret_redaction() -> None:
 
     redacting_factory._bloghub_redacts_secrets = True
     logging.setLogRecordFactory(redacting_factory)
+
+
+def _install_extra_redaction() -> None:
+    """Sanitize extra values after logging validates and adds the fields."""
+    make_record = logging.Logger.makeRecord
+    if getattr(make_record, "_bloghub_redacts_extras", False):
+        return
+
+    def redacting_make_record(
+        self, name, level, fn, lno, msg, args, exc_info, func=None, extra=None, sinfo=None,
+    ):
+        record = make_record(self, name, level, fn, lno, msg, args, exc_info, func, extra, sinfo)
+        # Keep caller-provided field names for formatters. The factory still
+        # owns message formatting, including Uvicorn's positional access args.
+        if extra is not None:
+            for key in extra:
+                if key in record.__dict__:
+                    field_name = key if isinstance(key, str) else None
+                    record.__dict__[key] = redact_payload(record.__dict__[key], key=field_name)
+        return record
+
+    redacting_make_record._bloghub_redacts_extras = True
+    logging.Logger.makeRecord = redacting_make_record
