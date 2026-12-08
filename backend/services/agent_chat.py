@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from anvil_safe_errors.models import SafeError
+
 import backend.services.cli_runner as runner
 import backend.store as store
 
@@ -10,6 +12,7 @@ import backend.store as store
 _ARTICLE_BLOCK = re.compile(
     r"BLOGHUB_ARTICLE_START[ \t]*\r?\n(.*?)\r?\nBLOGHUB_ARTICLE_END", re.DOTALL
 )
+_RECONCILE_TURN = "Check the saved session and provider activity before starting another turn."
 
 
 def _extract_article_update(text: str) -> tuple[str, str | None]:
@@ -86,9 +89,12 @@ def run_turn(*, user_id: str, session_id: str, article_revision_id: str) -> None
             elif kind == "checkpoint":
                 store.add_agent_checkpoint(user_id, session_id, event)
             elif kind == "error":
-                raise runner.RunnerUnavailable(
-                    event.get("message", "Provider chat failed")
+                failure = (
+                    runner.RunnerOutcomeUnknown
+                    if event.get("errorCode") == "runner_outcome_unknown"
+                    else runner.RunnerUnavailable
                 )
+                raise failure(event.get("message") or "Provider chat failed")
 
         if final_text:
             reply, article_update = _extract_article_update(final_text)
@@ -117,6 +123,24 @@ def run_turn(*, user_id: str, session_id: str, article_revision_id: str) -> None
         if current and current["status"] == "running":
             store.update_agent_session_status(
                 user_id, session_id, "waiting_for_input"
+            )
+    except runner.RunnerOutcomeUnknown:
+        current = store.get_agent_session(user_id, session_id)
+        if current and current["status"] not in {"canceled", "waiting_for_approval"}:
+            error = SafeError(
+                code="runner_outcome_unknown",
+                description="The runner did not confirm the turn outcome.",
+                diagnostics={"operation": "chat_stream"},
+            )
+            store.add_agent_event(user_id, session_id, "turn_failed", {
+                "error_code": error.code,
+                "description": error.description,
+                "outcome": error.outcome.value,
+                "diagnostics": error.diagnostics,
+                "recovery": _RECONCILE_TURN,
+            })
+            store.update_agent_session_status(
+                user_id, session_id, "failed", error.description,
             )
     except Exception as exc:
         current = store.get_agent_session(user_id, session_id)

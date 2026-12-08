@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 FROM python:3.12-slim
 
 # System deps: Node (for provider CLIs) and browser prerequisites
@@ -17,7 +18,8 @@ RUN npm install -g @openai/codex
 # Runner app
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN --mount=type=secret,id=github_netrc,target=/root/.netrc \
+    pip install --no-cache-dir -r requirements.txt
 RUN patchright install --with-deps chromium
 COPY main.py hashnode_browser.py medium_browser.py skyvern_browser.py browser_selectors.json ./
 COPY blog_extensions ./blog_extensions

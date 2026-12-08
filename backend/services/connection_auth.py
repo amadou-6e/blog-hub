@@ -4,6 +4,9 @@ from __future__ import annotations
 import os
 from urllib.parse import parse_qs, urlparse
 
+from anvil_safe_errors.models import SafeError
+from anvil_safe_errors.redaction import redact_text
+
 import backend.services.cli_runner as runner
 
 SUPPORTED_AGENT_PROVIDERS = {"anthropic", "openai"}
@@ -17,6 +20,10 @@ _RECOVERY = {
     "failed": "Retry login. If it fails again, verify the CLI runner is available.",
     "canceled": "Start a new login when you are ready to continue.",
 }
+_RUNNER_ERROR_CODES = _RECOVERY.keys() | {
+    "authorization_expired", "authorization_rejected", "authorization_timeout",
+    "not_authenticated", "provider_error",
+}
 
 
 class ConnectionAuthError(RuntimeError):
@@ -26,7 +33,7 @@ class ConnectionAuthError(RuntimeError):
 
 
 def _classify_failure(reason: str | None) -> tuple[str, str]:
-    message = (reason or "Provider login failed").strip()[:500]
+    message = redact_text(reason or "Provider login failed").strip()[:500]
     lowered = message.lower()
     if "rate limit" in lowered or "too many requests" in lowered or "429" in lowered:
         return "rate_limited", "rate_limited"
@@ -39,8 +46,17 @@ def _classify_failure(reason: str | None) -> tuple[str, str]:
     return "failed", "provider_error"
 
 
+def _public_error(code: str, reason: str | None, fallback: str) -> SafeError:
+    """Project the existing auth code and safe description independently."""
+    return SafeError(
+        code=code,
+        description=redact_text(reason or fallback).strip()[:500] or fallback,
+    )
+
+
 def response_for(flow: dict) -> dict:
     status = flow["status"]
+    message = flow.get("error_message")
     return {
         "flow_id": flow["id"],
         "provider": flow["provider"],
@@ -50,7 +66,7 @@ def response_for(flow: dict) -> dict:
         "device_code": flow.get("device_code"),
         "username": flow.get("username"),
         "error_code": flow.get("error_code"),
-        "error_message": flow.get("error_message"),
+        "error_message": redact_text(message) if message else message,
         "recovery": _RECOVERY.get(status),
         "expires_at": flow["expires_at"],
         "created_at": flow["created_at"],
@@ -82,6 +98,7 @@ def start(storage, user_id: str, provider: str) -> dict:
         return response_for(flow)
 
     status, error_code = _classify_failure(result.get("reason"))
+    error = _public_error(error_code, result.get("reason"), "Browser login is unavailable")
     flow = storage.create_connection_auth_flow(
         user_id,
         provider,
@@ -89,8 +106,8 @@ def start(storage, user_id: str, provider: str) -> dict:
         authorization_url=None,
         ttl_seconds=AUTH_TIMEOUT_SECONDS,
         status=status,
-        error_code=error_code,
-        error_message=(result.get("reason") or "Browser login is unavailable")[:500],
+        error_code=error.code,
+        error_message=error.description,
     )
     return response_for(flow)
 
@@ -126,15 +143,20 @@ def status(storage, user_id: str, flow_id: str) -> dict:
 
     if current in {"expired", "rejected", "timed_out", "rate_limited", "failed"}:
         normalized = current
-        error_code = provider_status.get("error_code") or current
+        runner_code = provider_status.get("error_code")
+        error_code = (
+            runner_code if isinstance(runner_code, str) and runner_code in _RUNNER_ERROR_CODES
+            else current
+        )
     else:
         normalized, error_code = _classify_failure(provider_status.get("reason"))
+    error = _public_error(error_code, provider_status.get("reason"), "Provider login failed")
     flow = storage.update_connection_auth_flow(
         user_id,
         flow_id,
         normalized,
-        error_code=error_code,
-        error_message=(provider_status.get("reason") or "Provider login failed")[:500],
+        error_code=error.code,
+        error_message=error.description,
     )
     return response_for(flow)
 

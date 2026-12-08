@@ -220,3 +220,80 @@ def test_regeneration_cleanup_preserves_queued_agent_patch(client):
     store.delete_patches(_USER_ID, "art_001")
 
     assert store.get_patch(_USER_ID, "art_001", patch["id"])["state"] == "pending"
+
+
+def test_turn_event_payload_is_safe_in_session_api_and_sqlite(client, monkeypatch, run_jobs):
+    session_id = _session(client)
+    monkeypatch.setattr(agent_chat.runner, "stream_chat", lambda **_kwargs: iter([
+        {"type": "checkpoint", "nativeSessionId": "native-123", "clientSecret": "event-sentinel"},
+        {"type": "assistant_delta", "text": "See https://public.invalid/story and ABCD-EFGH"},
+        {"type": "done", "exitCode": 0},
+    ]))
+
+    assert _turn(client, session_id, "Inspect it", run_jobs).status_code == 202
+    result = client.get(f"/api/agent-sessions/{session_id}/export")
+    assert result.status_code == 200
+    assert "sentinel" not in result.text
+    assert "ABCD-EFGH" not in result.text
+    assert "https://public.invalid/story" in result.text
+    assert "native-123" in result.text
+    dump = "\n".join(store._backend._con.iterdump())
+    assert "event-sentinel" not in dump
+    assert "ABCD-EFGH" not in dump
+
+
+def test_incomplete_runner_stream_has_reconciliation_and_is_not_replayed(
+    client, monkeypatch, run_jobs,
+):
+    import httpx
+
+    session_id = _session(client)
+    calls = []
+
+    def interrupted(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, text=(
+            '{"type":"assistant_delta","text":"callback_code=stream-sentinel"}\n'
+        ))
+
+    monkeypatch.setattr(agent_chat.runner, "_client", lambda: httpx.Client(
+        transport=httpx.MockTransport(interrupted), base_url="http://runner.invalid"
+    ))
+    accepted = _turn(client, session_id, "Inspect it", run_jobs)
+    assert accepted.status_code == 202
+    assert run_jobs(force_retries=True) == 0
+    assert calls == ["/chat/stream"]
+    job = client.get(f"/api/jobs/{accepted.json()['jobId']}").json()
+    assert job["status"] == "failed"
+    persisted = client.get(f"/api/agent-sessions/{session_id}")
+    assert "did not confirm the turn outcome" in persisted.json()["error"]
+    events = persisted.json()["events"]
+    failure = next(event["data"] for event in events if event["kind"] == "turn_failed")
+    assert failure["error_code"] == "runner_outcome_unknown"
+    assert failure["outcome"] == "unknown"
+    assert "Check" in failure["recovery"]
+    assert "retry" not in failure["recovery"].lower()
+    assert "stream-sentinel" not in persisted.text
+
+
+def test_legacy_tool_lookup_key_cannot_leak_through_session_export(client):
+    session_id = _session(client)
+    path = f"/api/agent-sessions/{session_id}/tool-calls"
+    created = client.post(path, json={"idempotency_key": "safe-key", "name": "Read"})
+    assert created.status_code == 201
+    tool_id = created.json()["toolCall"]["id"]
+
+    # Simulate the canonical value stored before the expanded diagnostic policy.
+    original_key = "https://login.invalid/callback?code=historical-sentinel"
+    db = store._backend._con
+    db.execute("UPDATE agent_tool_calls SET idempotency_key=? WHERE id=?", (original_key, tool_id))
+    db.commit()
+
+    duplicate = client.post(path, json={"idempotency_key": original_key, "name": "Read"})
+    assert duplicate.status_code == 200 and duplicate.json()["toolCall"]["id"] == tool_id
+    exported = client.get(f"/api/agent-sessions/{session_id}/export")
+    assert exported.status_code == 200
+    assert "historical-sentinel" not in duplicate.text + exported.text
+    assert db.execute(
+        "SELECT idempotency_key FROM agent_tool_calls WHERE id=?", (tool_id,),
+    ).fetchone()[0] == original_key

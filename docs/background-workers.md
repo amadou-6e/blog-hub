@@ -107,3 +107,9 @@ Use `--once` to claim at most one job during diagnostics:
 ```bash
 python scripts/bloghub_worker.py --once --log-level DEBUG
 ```
+
+If the CLI runner loses contact after possibly receiving generation or
+regeneration work, the job is parked with its effect claim intact. Its error
+directs the operator to check the saved job and provider activity before
+starting another run. A refused or known failed request follows the existing
+retry policy.

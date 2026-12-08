@@ -33,9 +33,11 @@ def main() -> int:
     os.environ["BLOGHUB_DB_PATH"] = args.database
     os.environ["BLOGHUB_BLOBS_DIR"] = args.blobs
     import backend.store as global_store
+    from backend.security import install_secret_redaction
     from backend.workers.handlers import HANDLERS
     from backend.workers.worker import DurableWorker
 
+    install_secret_redaction()
     logging.basicConfig(
         level=getattr(logging, args.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",

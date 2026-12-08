@@ -236,3 +236,28 @@ def test_generation_worker_completes_durable_session(store, monkeypatch):
     assert "Generated content survives restart" in persisted["messages"][-1]["content"]
     assert persisted["outputs"][0]["reference"] == article["id"]
     assert store.get_job(user_id, job["job_id"])["status"] == "completed"
+
+
+def test_legacy_idempotency_identity_is_reused_after_diagnostic_upgrade(store):
+    session = _create(store)
+    existing, created = store.record_agent_tool_call(
+        store.SEED_USER_ID, session["id"], name="inspect",
+        idempotency_key="https://public.invalid/work/one",
+    )
+    assert created
+    store._con.execute(
+        "UPDATE agent_tool_calls SET idempotency_key=? WHERE id=?",
+        ("cookie=[REDACTED];safe-label", existing["id"]),
+    )
+    store._con.commit()
+
+    duplicate, created_again = store.record_agent_tool_call(
+        store.SEED_USER_ID, session["id"], name="inspect",
+        idempotency_key="cookie=legacy-sentinel;safe-label",
+    )
+    assert not created_again
+    assert duplicate["id"] == existing["id"]
+    assert store._con.execute(
+        "SELECT idempotency_key FROM agent_tool_calls WHERE id=?",
+        (existing["id"],),
+    ).fetchone()["idempotency_key"] == "cookie=[REDACTED];safe-label"

@@ -2,25 +2,18 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from anvil_safe_errors.redaction import redact_payload, redact_text
+
+from backend.store.identity import stored_lookup_key
+
 _ACTIVE = {"running", "waiting_for_input", "waiting_for_approval", "waiting_for_resume"}
 _TERMINAL = {"completed", "failed", "canceled", "expired"}
 _STATUSES = _ACTIVE | _TERMINAL
-_SENSITIVE_KEYS = {
-    "authorization", "cookie", "password", "secret", "token", "access_token",
-    "refresh_token", "api_key", "apikey", "client_secret", "credential",
-}
-_SECRET_PATTERNS = (
-    re.compile(r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+"),
-    re.compile(r"(?i)((?:cookie|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|token)\s*[:=]\s*)[^\s,;]+"),
-    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"),
-    re.compile(r"\b(?:sk[-_]|ghp_|github_pat_)[A-Za-z0-9_-]{8,}\b"),
-)
 
 
 def _now() -> datetime:
@@ -35,26 +28,9 @@ def _loads(value: str | None) -> Any:
     return json.loads(value) if value else None
 
 
-def _sanitize(value: Any, key: str | None = None) -> Any:
-    if key:
-        normalized = key.lower().replace("-", "_")
-        if normalized in _SENSITIVE_KEYS or normalized.endswith(
-            ("_token", "_secret", "_password", "_cookie", "_credential", "_api_key")
-        ):
-            return "[REDACTED]"
-    if isinstance(value, dict):
-        return {str(k): _sanitize(v, str(k)) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize(item) for item in value]
-    if isinstance(value, str):
-        result = value
-        for pattern in _SECRET_PATTERNS:
-            replacement = r"\1[REDACTED]" if pattern.groups else "[REDACTED]"
-            result = pattern.sub(replacement, result)
-        return result
-    if value is None or isinstance(value, (bool, int, float)):
-        return value
-    return str(value)
+def _sanitize(value: Any) -> Any:
+    """Redact session content without losing ordinary article links."""
+    return redact_payload(value, preserve_public_urls=True)
 
 
 def _json(value: Any) -> str:
@@ -63,6 +39,10 @@ def _json(value: Any) -> str:
 
 def _row(row: sqlite3.Row) -> dict:
     result = dict(row)
+    if "idempotency_key" in result:
+        result["idempotency_key"] = redact_text(
+            result["idempotency_key"], preserve_public_urls=True
+        )
     for field in ("metadata_json", "data_json", "arguments_json", "result_json",
                   "request_json", "response_json", "state_json"):
         if field in result:
@@ -223,7 +203,7 @@ class AgentSessionStoreMixin:
         name: str, arguments: dict | None = None,
     ) -> tuple[dict, bool]:
         self._require_session(user_id, session_id)
-        safe_idempotency_key = _sanitize(idempotency_key)
+        safe_idempotency_key = stored_lookup_key(idempotency_key)
         existing = self._con.execute(
             "SELECT * FROM agent_tool_calls WHERE session_id=? AND idempotency_key=?",
             (session_id, safe_idempotency_key),
@@ -275,7 +255,7 @@ class AgentSessionStoreMixin:
                 """UPDATE agent_tool_calls SET status=?, result_json=?, error=?, completed_at=?
                    WHERE id=? AND session_id=? AND status IN ('pending','running')""",
                 (status, _json(result) if result is not None else None,
-                 _sanitize(error) if error else None, _ts(_now()), tool_call_id, session_id),
+                 redact_text(error) if error else None, _ts(_now()), tool_call_id, session_id),
             )
             if cursor.rowcount != 1:
                 raise ValueError("Tool call is missing or already completed")
@@ -385,7 +365,7 @@ class AgentSessionStoreMixin:
             """UPDATE agent_sessions SET status=?, error=?, updated_at=?,
                last_activity_at=?, completed_at=?, version=version+1
                WHERE id=? AND user_id=?""",
-            (status, _sanitize(error) if error else None, now, now, completed,
+            (status, redact_text(error) if error else None, now, now, completed,
              session_id, user_id),
         )
         if cursor.rowcount != 1:

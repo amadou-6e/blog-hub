@@ -85,3 +85,28 @@ def test_device_code_flow_uses_same_status_endpoint(
 def test_callback_flow_requires_authentication(anon_client: TestClient):
     response = anon_client.post("/api/connections/anthropic/auth-flows")
     assert response.status_code == 401
+
+
+def test_failed_auth_flow_redacts_public_response_and_sqlite(client, monkeypatch):
+    import backend.store as store
+
+    monkeypatch.setattr(connection_auth.runner, "login", lambda provider: {
+        "available": False,
+        "reason": (
+            "429 too many requests "
+            "https://login.invalid/callback?%63ode=auth-callback-sentinel "
+            "password=auth-password-sentinel ABCD-EFGH"
+        ),
+    })
+
+    response = client.post("/api/connections/openai/auth-flows")
+    assert response.status_code == 201
+    flow = response.json()
+    assert flow["status"] == flow["errorCode"] == "rate_limited"
+    assert "429 too many requests" in flow["errorMessage"]
+    assert "Wait" in flow["recovery"]
+    assert "sentinel" not in response.text
+    assert "ABCD-EFGH" not in response.text
+    dump = "\n".join(store._backend._con.iterdump())
+    assert "auth-callback-sentinel" not in dump
+    assert "auth-password-sentinel" not in dump

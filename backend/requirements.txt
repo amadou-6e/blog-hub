@@ -10,3 +10,4 @@ aiofiles>=23.2.1
 requests>=2.32.0
 cryptography>=42.0.0
 passlib[bcrypt]>=1.7.4
+anvil-safe-errors @ https://api.github.com/repos/amadou-6e/agent-anvil/tarball/a0e6c0eae30ec759534983fb29cbb24ece8e675f#subdirectory=tools/agents/safe-errors

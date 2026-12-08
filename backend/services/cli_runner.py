@@ -10,10 +10,13 @@ Callers convert that to an appropriate HTTP response (503).
 """
 from __future__ import annotations
 
+import json
 import os
 from typing import Iterator, Optional
 
 import httpx
+
+from anvil_safe_errors.compat import redact_secrets
 
 CLI_RUNNER_URL = os.environ.get("CLI_RUNNER_URL", "http://localhost:8001").rstrip("/")
 
@@ -21,7 +24,14 @@ _TIMEOUT = httpx.Timeout(connect=3.0, read=70.0, write=10.0, pool=5.0)
 
 
 class RunnerUnavailable(Exception):
-    """Raised when the CLI runner is not reachable or returns an unexpected error."""
+    """Expose a diagnostic-safe message for a CLI runner failure."""
+
+    def __init__(self, message: object) -> None:
+        super().__init__(redact_secrets(message))
+
+
+class RunnerOutcomeUnknown(RunnerUnavailable):
+    """The runner may have accepted work without confirming its outcome."""
 
 
 # ── Internal helper ────────────────────────────────────────────────────────────
@@ -131,10 +141,28 @@ def stream_chat(
             ) as response:
                 response.raise_for_status()
                 for line in response.iter_lines():
-                    if line:
-                        yield __import__("json").loads(line)
-    except (httpx.ConnectError, httpx.HTTPStatusError, httpx.ReadTimeout) as exc:
+                    if not line:
+                        continue
+                    event = json.loads(line)
+                    if not isinstance(event, dict):
+                        raise RunnerOutcomeUnknown("The runner returned an invalid chat event.")
+                    if event.get("type") == "done":
+                        exit_code = event.get("exitCode")
+                        if type(exit_code) is not int:
+                            raise RunnerOutcomeUnknown("The runner did not report a valid exit code.")
+                        if exit_code:
+                            raise RunnerUnavailable(f"Provider exited with status {exit_code}")
+                        yield event
+                        return
+                    yield event
+                raise RunnerOutcomeUnknown("The runner stream ended before confirming completion.")
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
         raise RunnerUnavailable(f"Chat runner unavailable: {exc}") from exc
+    except httpx.HTTPStatusError as exc:
+        failure = RunnerOutcomeUnknown if exc.response.status_code >= 500 else RunnerUnavailable
+        raise failure(f"Chat runner unavailable: {exc}") from exc
+    except (httpx.TransportError, ValueError) as exc:
+        raise RunnerOutcomeUnknown(f"Chat runner interrupted: {exc}") from exc
 
 
 def cancel_chat(session_id: str) -> None:
@@ -459,7 +487,8 @@ def run_task(
     Execute a CLI task against article content.
 
     Returns { exit_code, stdout, stderr, truncated }.
-    Raises RunnerUnavailable on network error or 503 from runner.
+    Raises RunnerUnavailable for refused work and RunnerOutcomeUnknown when
+    the request may have been accepted without a confirmed result.
 
     api_key: when provided, injected as the provider credential in the
     cli-runner subprocess env. Never logged or written to disk.
@@ -479,10 +508,15 @@ def run_task(
         with _client() as c:
             resp = c.post("/tasks/run", json=payload, timeout=_TASK_TIMEOUT)
             if resp.status_code == 503:
+                # The task endpoint uses 503 for authentication checks before dispatch.
                 raise RunnerUnavailable(resp.json().get("detail", "provider not authenticated"))
             resp.raise_for_status()
             return resp.json()
-    except httpx.ConnectError:
-        raise RunnerUnavailable("CLI runner not reachable at " + CLI_RUNNER_URL)
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+        raise RunnerUnavailable(f"CLI runner not reachable at {CLI_RUNNER_URL}") from exc
     except httpx.HTTPStatusError as exc:
-        raise RunnerUnavailable(f"Runner error {exc.response.status_code}: {exc.response.text}")
+        status = exc.response.status_code
+        failure = RunnerOutcomeUnknown if status >= 500 else RunnerUnavailable
+        raise failure(f"Runner error {status}: {exc.response.text}") from exc
+    except (httpx.TransportError, ValueError) as exc:
+        raise RunnerOutcomeUnknown(f"Runner task interrupted: {exc}") from exc

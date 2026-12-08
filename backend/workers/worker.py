@@ -87,6 +87,9 @@ class JobContext:
             return cached
         try:
             result = operation()
+        except UncertainSideEffect:
+            # Leave ownership of an unconfirmed effect in the durable ledger.
+            raise
         except Exception:
             if release_on_error:
                 self.store.abort_job_effect(self.job_id, self.worker_id, effect_key)
