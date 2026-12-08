@@ -13,6 +13,7 @@ Endpoints:
 from __future__ import annotations
 
 import json as _json
+import logging
 import os
 import re
 import shutil
@@ -27,27 +28,14 @@ from typing import Iterator, Optional
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _DEVICE_CODE_RE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b")
-_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
-_SECRET_REDACTIONS = (
-    re.compile(r"(?i)((?:cookie|set-cookie)\s*[:=]\s*)[^\r\n]+"),
-    re.compile(
-        r'(?i)(["\']?(?:access_token|refresh_token|token|code|cookie|set-cookie|'
-        r'api_key|client_secret|password|session|authorization|'
-        r'proxy_authorization)["\']?\s*[:=]\s*["\']?)'
-        r'[^\s,;"\'}]+(["\']?)'
-    ),
-    re.compile(
-        r"(?i)((?:authorization|proxy-authorization)\s*[:=]\s*"
-        r"(?:bearer|basic)?\s*)[^\s,;]+"
-    ),
-    re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]+"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
-    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[opsu]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})\b"),
-)
-
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+
+from anvil_safe_errors.compat import _safe_reason
+from anvil_safe_errors.logging import SecretRedactionFilter
+from anvil_safe_errors.models import ExecutionOutcome, SafeError
+from anvil_safe_errors.redaction import redact_text
 
 from blog_extensions import (
     ArticleInput,
@@ -67,6 +55,11 @@ from skyvern_browser import (
     profile_directory,
     start_browser_login,
 )
+
+# HTTP client logging can contain the callback URL in a positional argument.
+_http_logger = logging.getLogger("httpx")
+if not any(isinstance(item, SecretRedactionFilter) for item in _http_logger.filters):
+    _http_logger.addFilter(SecretRedactionFilter())
 
 app = FastAPI(title="BlogHub CLI Runner", version="0.1.0")
 
@@ -194,25 +187,6 @@ class StatusResponse(BaseModel):
     username: Optional[str] = None
     reason: Optional[str] = None
     error_code: Optional[str] = None
-
-
-def _safe_reason(value: str | None) -> str:
-    """Return an actionable error with credentials and auth artifacts removed."""
-    cleaned = _ANSI_RE.sub("", value or "Provider login failed")
-    cleaned = _URL_RE.sub("[redacted-url]", cleaned)
-    cleaned = _DEVICE_CODE_RE.sub("[redacted-code]", cleaned)
-    cleaned = re.sub(
-        r"(?i)((?:code|state|token)=)[^\s&#]+", r"\1[redacted]", cleaned
-    )
-    for pattern in _SECRET_REDACTIONS:
-        if pattern.groups == 2:
-            replacement = r"\1[redacted]\2"
-        elif pattern.groups == 1:
-            replacement = r"\1[redacted]"
-        else:
-            replacement = "[redacted]"
-        cleaned = pattern.sub(replacement, cleaned)
-    return " ".join(cleaned.split())[:300]
 
 
 def _failure_status(reason: str | None) -> tuple[str, str]:
@@ -354,7 +328,7 @@ def browser_operation(platform: str, operation: str, req: BrowserOperationReques
     try:
         profile_dir = profile_directory(req.organization_id, req.profile_id)
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        raise HTTPException(422, _safe_reason(str(exc))) from exc
     if not profile_dir.is_dir():
         raise HTTPException(409, f"{platform.title()} browser profile is unavailable")
     try:
@@ -399,7 +373,7 @@ def browser_login(platform: str, req: Optional[HashnodeBrowserLoginRequest] = No
             login_url=extension.login.login_url,
         )
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        raise HTTPException(422, _safe_reason(str(exc))) from exc
     except SkyvernUnavailable as exc:
         raise HTTPException(503, _safe_reason(str(exc))) from exc
 
@@ -415,7 +389,7 @@ def browser_login_status(platform: str, session_id: str):
     try:
         return get_browser_login(session_id, platform)
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        raise HTTPException(422, _safe_reason(str(exc))) from exc
     except SkyvernUnavailable as exc:
         raise HTTPException(503, _safe_reason(str(exc))) from exc
 
@@ -432,7 +406,7 @@ def browser_login_cancel(platform: str, session_id: str):
         close_browser_login(session_id)
         return {"status": "canceled"}
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        raise HTTPException(422, _safe_reason(str(exc))) from exc
     except SkyvernUnavailable as exc:
         raise HTTPException(503, _safe_reason(str(exc))) from exc
 
@@ -460,7 +434,7 @@ def browser_login_complete(
         verification = extension.login.verify_profile(Path(profile["profile_dir"]))
         return {**verification, **profile}
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        raise HTTPException(422, _safe_reason(str(exc))) from exc
     except SkyvernUnavailable as exc:
         raise HTTPException(503, _safe_reason(str(exc))) from exc
     except Exception as exc:
@@ -479,7 +453,7 @@ def browser_profile_delete(platform: str, profile_id: str):
         delete_browser_profile(profile_id)
         return {"status": "disconnected"}
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        raise HTTPException(422, _safe_reason(str(exc))) from exc
     except SkyvernUnavailable as exc:
         raise HTTPException(503, _safe_reason(str(exc))) from exc
 
@@ -723,6 +697,13 @@ def auth_submit_code(provider: str, body: SubmitCodeRequest):
             ),
         )
 
+    def callback_reason(detail: str) -> str:
+        # The provider can echo a known opaque code without a field name.
+        for value in (auth_code, state):
+            if value:
+                detail = detail.replace(value, "[redacted]")
+        return _safe_reason(detail)
+
     import httpx as _httpx
     # The CLI Node process listens on ::1 (IPv6 loopback). Try both ::1 and 127.0.0.1.
     last_err: Exception | None = None
@@ -735,7 +716,7 @@ def auth_submit_code(provider: str, body: SubmitCodeRequest):
                 follow_redirects=True,
             )
             if resp.status_code not in (200, 302, 303):
-                raise HTTPException(status_code=502, detail=f"CLI callback returned {resp.status_code}: {resp.text[:200]}")
+                raise HTTPException(status_code=502, detail=f"CLI callback returned {resp.status_code}: {callback_reason(resp.text)[:200]}")
             break
         except _httpx.ConnectError as e:
             last_err = e
@@ -743,9 +724,9 @@ def auth_submit_code(provider: str, body: SubmitCodeRequest):
         except HTTPException:
             raise
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
+            raise HTTPException(status_code=500, detail=callback_reason(str(exc))) from exc
     else:
-        raise HTTPException(status_code=503, detail=f"Could not reach CLI callback on port {callback_port}: {last_err}")
+        raise HTTPException(status_code=503, detail=f"Could not reach CLI callback on port {callback_port}: {callback_reason(str(last_err))}")
 
     return {"status": "submitted"}
 
@@ -906,7 +887,8 @@ def openai_save_key(body: SaveKeyRequest):
         raise HTTPException(status_code=422, detail="key must not be empty")
     ok, detail = _openai_validate_key(key)
     if not ok:
-        raise HTTPException(status_code=400, detail=f"Key rejected by OpenAI: {detail}")
+        safe_detail = _safe_reason(detail.replace(key, "[redacted]"))
+        raise HTTPException(status_code=400, detail=f"Key rejected by OpenAI: {safe_detail}")
     _openai_write_key(key)
     return {"status": "connected"}
 
@@ -1035,6 +1017,7 @@ def chat_stream(req: ChatRequest):
 
     def generate() -> Iterator[str]:
         stderr: list[str] = []
+        proc = None
         try:
             proc = subprocess.Popen(
                 _chat_command(req, article_path), stdout=subprocess.PIPE,
@@ -1067,6 +1050,8 @@ def chat_stream(req: ChatRequest):
                 except _json.JSONDecodeError:
                     continue
                 for event in _normalize_chat_event(req.provider, raw):
+                    if event["type"] == "error":
+                        event["message"] = _safe_reason(event["message"])
                     yield _json_line(event)
             proc.wait(timeout=TASK_TIMEOUT)
             stderr_thread.join(timeout=2)
@@ -1074,7 +1059,16 @@ def chat_stream(req: ChatRequest):
                 yield _json_line({"type": "error", "message": _safe_reason("".join(stderr))})
             yield _json_line({"type": "done", "exitCode": proc.returncode})
         except (OSError, subprocess.TimeoutExpired) as exc:
-            yield _json_line({"type": "error", "message": _safe_reason(str(exc))})
+            outcome = ExecutionOutcome.NOT_STARTED if proc is None else ExecutionOutcome.UNKNOWN
+            error = SafeError(
+                code=("runner_not_started" if proc is None else "runner_outcome_unknown"),
+                description=_safe_reason(str(exc)) or "The runner stopped before confirming execution.",
+                outcome=outcome,
+            )
+            yield _json_line({
+                "type": "error", "message": error.description,
+                "errorCode": error.code, "outcome": error.outcome.value,
+            })
             yield _json_line({"type": "done", "exitCode": 1})
         finally:
             _chat_processes.pop(req.session_id, None)
@@ -1149,7 +1143,7 @@ def tasks_run(req: TaskRequest):
     try:
         probe = subprocess.run(cfg["whoami_args"], env=env, capture_output=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise HTTPException(503, f"Cannot verify auth: {exc}")
+        raise HTTPException(503, f"Cannot verify auth: {_safe_reason(str(exc))}")
     if probe.returncode != 0:
         raise HTTPException(503, "Provider not authenticated")
 
@@ -1217,7 +1211,7 @@ def tasks_run(req: TaskRequest):
         return TaskResponse(
             exit_code=proc.returncode,
             stdout="".join(stdout_chunks),
-            stderr="".join(stderr_chunks),
+            stderr=redact_text("".join(stderr_chunks)),
             truncated=truncated,
         )
 

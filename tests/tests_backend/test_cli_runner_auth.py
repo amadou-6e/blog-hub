@@ -102,3 +102,46 @@ def test_codex_receives_article_from_audited_runner_tool_without_shell_requireme
     assert "<!-- bloghub-agent: COMMAND -->" in prompt
     assert "BLOGHUB_ARTICLE_START" in prompt
     assert "all other article prose" in prompt
+
+
+def test_runner_auth_status_redacts_provider_diagnostics(monkeypatch):
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+
+    runner = _runner_module()
+    monkeypatch.setattr(runner, "_build_env", lambda *_args: {})
+    monkeypatch.setattr(runner.subprocess, "run", lambda *_args, **_kwargs: SimpleNamespace(
+        stdout="429 too many requests https://login.invalid/callback?%63ode=runner-sentinel",
+        stderr="\npassword=runner-password-sentinel clientSecret=runner-camel-sentinel ABCD-EFGH",
+        returncode=1,
+    ))
+
+    response = TestClient(runner.app).get("/auth/openai/status")
+    assert response.status_code == 200
+    assert response.json()["error_code"] == "rate_limited"
+    assert "429 too many requests" in response.json()["reason"]
+    assert "sentinel" not in response.text
+    assert "ABCD-EFGH" not in response.text
+
+
+def test_callback_error_hides_exact_opaque_credentials(monkeypatch):
+    from types import SimpleNamespace
+    import httpx
+    from fastapi.testclient import TestClient
+
+    runner = _runner_module()
+    runner._login_sessions["anthropic"] = {
+        "proc": SimpleNamespace(poll=lambda: None),
+        "callback_port": 54322,
+    }
+    monkeypatch.setattr(httpx, "get", lambda *_args, **_kwargs: httpx.Response(
+        403, text="Access denied for callback-sentinel and state-sentinel",
+    ))
+
+    response = TestClient(runner.app).post("/auth/anthropic/submit-code", json={
+        "code": "callback-sentinel#state-sentinel",
+    })
+    assert response.status_code == 502
+    assert "403" in response.json()["detail"]
+    assert "Access denied" in response.json()["detail"]
+    assert "sentinel" not in response.text

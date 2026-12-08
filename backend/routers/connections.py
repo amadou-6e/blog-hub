@@ -27,6 +27,8 @@ import re
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
+
+from anvil_safe_errors.compat import redact_secrets
 from pydantic import BaseModel
 from fastapi.responses import HTMLResponse
 
@@ -667,7 +669,7 @@ def submit_code(conn_id: str, body: SubmitCodeRequest):
     except httpx.ConnectError:
         raise HTTPException(status_code=503, detail="CLI runner not reachable")
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+        raise HTTPException(status_code=502, detail=redact_secrets(str(exc))) from exc
 
 
 # ── CLI login status (poll endpoint) ─────────────────────────────────────────
@@ -703,7 +705,7 @@ def cli_login_status(request: Request, conn_id: str):
     if status == "pending":
         return {"status": "pending"}
 
-    return {"status": "error", "errorMessage": result.get("reason", "Login failed")}
+    return {"status": "error", "errorMessage": redact_secrets(result.get("reason", "Login failed"))}
 
 
 # ── Platform draft fetchers ───────────────────────────────────────────────────

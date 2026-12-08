@@ -1,0 +1,14 @@
+services:
+  backend:
+    build:
+      secrets: [github_netrc]
+  worker:
+    build:
+      secrets: [github_netrc]
+  cli-runner:
+    build:
+      secrets: [github_netrc]
+
+secrets:
+  github_netrc:
+    file: ${BLOGHUB_GITHUB_NETRC:?Set BLOGHUB_GITHUB_NETRC to a netrc file outside the repository}

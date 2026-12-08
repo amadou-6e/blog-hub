@@ -1,6 +1,8 @@
 """AI generation logic shared by durable worker handlers."""
 from __future__ import annotations
 
+from anvil_safe_errors.redaction import redact_text
+
 import backend.store as store
 import backend.services.cli_runner as runner
 
@@ -78,10 +80,12 @@ def generate_markdown(
             context_md=context_text if context_text else None,
             api_key=api_key,
         )
+    except runner.RunnerOutcomeUnknown:
+        raise
     except runner.RunnerUnavailable as exc:
         raise GenerationError(str(exc)) from exc
     if result.get("exit_code", 1) != 0:
-        error = (result.get("stderr") or result.get("stdout") or "unknown error")[:500]
+        error = redact_text(result.get("stderr") or result.get("stdout") or "unknown error")[:500]
         raise GenerationError(f"Generation failed: {error}")
     generated = result.get("stdout", "")
     if not generated.strip():
@@ -166,6 +170,12 @@ def run_generation(
             destinations=destinations,
             session_id=session_id,
         )
+    except runner.RunnerOutcomeUnknown:
+        error = "Check the saved job and provider activity before starting another run."
+        store.complete_job(user_id, job_id, error=error)
+        if session_id:
+            store.update_agent_session_status(user_id, session_id, "failed", error)
+        return
     except GenerationError as exc:
         store.complete_job(user_id, job_id, error=str(exc))
         if session_id:

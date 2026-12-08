@@ -211,3 +211,35 @@ def test_logging_filter_redacts_message_and_arguments():
     )
     assert SecretRedactionFilter().filter(numeric_record)
     assert numeric_record.getMessage() == "status 200"
+
+
+def test_backend_logging_pipeline_redacts_combined_message_and_arguments(caplog):
+    logger = logging.getLogger("backend.services.connection_auth")
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        logger.warning(
+            "Runner refused request status=%d callback_code=%s",
+            429,
+            "log-callback-sentinel",
+        )
+    assert "status=429" in caplog.text
+    assert "log-callback-sentinel" not in caplog.text
+
+
+def test_uvicorn_access_formatter_keeps_status_and_masks_query():
+    from uvicorn.logging import AccessFormatter
+
+    logger = logging.getLogger("uvicorn.access")
+    record = logger.makeRecord(
+        logger.name, logging.INFO, __file__, 1,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:1234", "POST", "/auth/openai/status?%63ode=access-sentinel", "1.1", 200),
+        None,
+    )
+    formatter = AccessFormatter(
+        fmt='%(client_addr)s - "%(request_line)s" %(status_code)s',
+        use_colors=False,
+    )
+    line = formatter.format(record)
+    assert "/auth/openai/status?[REDACTED]" in line
+    assert "200 OK" in line
+    assert "access-sentinel" not in line

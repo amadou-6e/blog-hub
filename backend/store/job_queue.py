@@ -7,7 +7,9 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from backend.store.agent_sessions import _sanitize
+from anvil_safe_errors.redaction import redact_payload, redact_text
+
+from backend.store.identity import stored_lookup_key
 
 TERMINAL_JOB_STATUSES = {"completed", "failed", "canceled", "expired"}
 CLAIMABLE_JOB_STATUSES = {"queued", "waiting"}
@@ -30,7 +32,7 @@ def _ts(value: datetime) -> str:
 
 
 def _json(value: Any) -> str:
-    return json.dumps(_sanitize(value), separators=(",", ":"), sort_keys=True)
+    return json.dumps(redact_payload(value, preserve_public_urls=True), separators=(",", ":"), sort_keys=True)
 
 
 def _loads(value: str | None) -> Any:
@@ -67,11 +69,11 @@ class DurableJobStoreMixin:
         timeout_seconds: int = 300, expires_in_seconds: int | None = None,
     ) -> dict:
         now = _now()
-        safe_key = _sanitize(idempotency_key) if idempotency_key else None
+        safe_key = stored_lookup_key(idempotency_key) if idempotency_key else None
         if safe_key:
             existing = self._con.execute(
                 "SELECT * FROM jobs WHERE user_id=? AND kind=? AND idempotency_key=?",
-                (user_id, _sanitize(job_type), safe_key),
+                (user_id, stored_lookup_key(job_type), safe_key),
             ).fetchone()
             if existing:
                 return _job_row(existing)
@@ -81,8 +83,8 @@ class DurableJobStoreMixin:
             if expires_in_seconds is not None else None
         )
         values = (
-            job_id, _sanitize(job_type), article_id, "queued", _json(payload or {}),
-            _sanitize(queue), int(priority), safe_key, max(1, int(max_attempts)),
+            job_id, stored_lookup_key(job_type), article_id, "queued", _json(payload or {}),
+            stored_lookup_key(queue), int(priority), safe_key, max(1, int(max_attempts)),
             _ts(now), max(1, int(timeout_seconds)), _ts(now), _ts(now), expires_at,
             user_id,
         )
@@ -102,7 +104,7 @@ class DurableJobStoreMixin:
                 raise
             existing = self._con.execute(
                 "SELECT * FROM jobs WHERE user_id=? AND kind=? AND idempotency_key=?",
-                (user_id, _sanitize(job_type), safe_key),
+                (user_id, stored_lookup_key(job_type), safe_key),
             ).fetchone()
             if existing is None:
                 raise
@@ -116,7 +118,7 @@ class DurableJobStoreMixin:
             return None
         row = self._con.execute(
             "SELECT * FROM jobs WHERE user_id=? AND kind=? AND idempotency_key=?",
-            (user_id, _sanitize(job_type), _sanitize(idempotency_key)),
+            (user_id, stored_lookup_key(job_type), stored_lookup_key(idempotency_key)),
         ).fetchone()
         return _job_row(row) if row else None
 
@@ -385,14 +387,14 @@ class DurableJobStoreMixin:
                 """UPDATE jobs SET status=?, available_at=?, terminal_error=?, error=?,
                    completed_at=?, updated_at=?, claimed_by=NULL, lease_expires_at=NULL
                    WHERE job_id=?""",
-                (status, available_at, _sanitize(error), _sanitize(error),
+                (status, available_at, redact_text(error), redact_text(error),
                  now_s if terminal else None, now_s, job_id),
             )
             if row["attempt_count"]:
                 self._con.execute(
                     """UPDATE job_attempts SET status=?, finished_at=?, error=?
                        WHERE job_id=? AND attempt=?""",
-                    (status, now_s, _sanitize(error), job_id, row["attempt_count"]),
+                    (status, now_s, redact_text(error), job_id, row["attempt_count"]),
                 )
         return status
 
@@ -409,12 +411,12 @@ class DurableJobStoreMixin:
                 """UPDATE jobs SET status='waiting', available_at=NULL,
                    terminal_error=?, error=?, updated_at=?, claimed_by=NULL,
                    lease_expires_at=NULL WHERE job_id=?""",
-                (_sanitize(error), _sanitize(error), now_s, job_id),
+                (redact_text(error), redact_text(error), now_s, job_id),
             )
             self._con.execute(
                 """UPDATE job_attempts SET status='waiting', finished_at=?, error=?
                    WHERE job_id=? AND attempt=?""",
-                (now_s, _sanitize(error), job_id, row["attempt_count"]),
+                (now_s, redact_text(error), job_id, row["attempt_count"]),
             )
 
     def retry_job(self, user_id: str, job_id: str) -> dict | None:
@@ -443,7 +445,7 @@ class DurableJobStoreMixin:
     def begin_job_effect(
         self, job_id: str, worker_id: str, effect_key: str,
     ) -> tuple[Any, bool]:
-        safe_key = _sanitize(effect_key)
+        safe_key = stored_lookup_key(effect_key)
         with self._workspace_lock.acquire():
             with self._con:
                 job = self._con.execute(
@@ -473,7 +475,7 @@ class DurableJobStoreMixin:
     def complete_job_effect(
         self, job_id: str, worker_id: str, effect_key: str, result: Any,
     ) -> None:
-        safe_key = _sanitize(effect_key)
+        safe_key = stored_lookup_key(effect_key)
         with self._con:
             job = self._con.execute(
                 "SELECT 1 FROM jobs WHERE job_id=? AND status='running' AND claimed_by=?",
@@ -493,7 +495,7 @@ class DurableJobStoreMixin:
         self, job_id: str, worker_id: str, effect_key: str,
     ) -> None:
         """Release an effect after a failure known to precede its side effect."""
-        safe_key = _sanitize(effect_key)
+        safe_key = stored_lookup_key(effect_key)
         with self._con:
             job = self._con.execute(
                 "SELECT 1 FROM jobs WHERE job_id=? AND status='running' AND claimed_by=?",

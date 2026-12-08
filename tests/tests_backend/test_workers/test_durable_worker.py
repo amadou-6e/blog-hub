@@ -211,3 +211,44 @@ def test_scheduled_medium_sync_uses_connected_browser_profile(store, monkeypatch
     assert completed["status"] == "completed"
     assert completed["result"]["status"] == "succeeded"
     assert completed["checkpoint"]["platform"] == "medium"
+
+
+def test_unconfirmed_generation_parks_without_replaying_provider_work(
+    client, monkeypatch, run_jobs,
+):
+    import httpx
+
+    from backend.services import cli_runner
+    import backend.store as storage
+
+    storage.save_connection(
+        storage._backend.SEED_USER_ID, "openai", token="web_session:openai", status="connected"
+    )
+    calls = []
+
+    def interrupted(request):
+        calls.append(request.url.path)
+        raise httpx.ReadTimeout("callback_code=generation-sentinel", request=request)
+
+    monkeypatch.setattr(cli_runner, "_client", lambda: httpx.Client(
+        transport=httpx.MockTransport(interrupted), base_url="http://runner.invalid"
+    ))
+    response = client.post("/api/agent/generate", json={
+        "brief": "Write an article.",
+        "provider": "codex",
+        "skill": "tutorial",
+        "wordCount": 1000,
+        "destinations": [],
+    })
+    assert response.status_code == 202
+    job_id = response.json()["jobId"]
+    assert run_jobs() == 1
+    assert run_jobs(force_retries=True) == 0
+    assert calls == ["/tasks/run"]
+    job = client.get(f"/api/jobs/{job_id}").json()
+    assert job["status"] == "waiting"
+    assert job["availableAt"] is None
+    assert "Check" in job["error"]
+    assert "generation-sentinel" not in job["error"]
+    dump = "\n".join(storage._backend._con.iterdump())
+    assert "generation-sentinel" not in dump

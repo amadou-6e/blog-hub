@@ -4,3 +4,4 @@ uvicorn[standard]>=0.29.0
 pydantic>=2.7.0
 patchright==1.62.1
 markdown-it-py>=3.0.0
+anvil-safe-errors @ https://api.github.com/repos/amadou-6e/agent-anvil/tarball/a0e6c0eae30ec759534983fb29cbb24ece8e675f#subdirectory=tools/agents/safe-errors

@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from dataclasses import asdict
 
+from anvil_safe_errors.redaction import redact_text
+
 import backend.services.cli_runner as runner
 import backend.services.agent_chat as agent_chat
 import backend.services.browser_publish as browser_publish
@@ -20,6 +22,7 @@ from backend.services.hashnode_sync import (
     sync_hashnode_browser_records,
 )
 from backend.services.medium_sync import sync_medium_browser_records
+from backend.store.job_queue import UncertainSideEffect
 from backend.workers.worker import (
     JobContext,
     PermanentJobError,
@@ -27,14 +30,17 @@ from backend.workers.worker import (
 )
 
 
+_RECONCILE_JOB = "Check the saved job and provider activity before starting another run."
+
+
 def handle_generate(context: JobContext, payload: dict) -> dict:
     required = ("article_id", "brief", "skill", "provider", "word_count")
     if any(key not in payload for key in required):
         raise PermanentJobError("Generate job payload is incomplete")
-    try:
-        generated = context.run_effect(
-            "provider-generation",
-            lambda: generate_markdown(
+
+    def ask_provider() -> str:
+        try:
+            return generate_markdown(
                 context.store,
                 user_id=context.user_id,
                 brief=payload["brief"],
@@ -42,11 +48,15 @@ def handle_generate(context: JobContext, payload: dict) -> dict:
                 provider=payload["provider"],
                 word_count=payload["word_count"],
                 context_text=payload.get("context_text"),
-            ),
-            release_on_error=True,
-        )
-    except GenerationError as exc:
-        raise RetryableJobError(str(exc)) from exc
+            )
+        except runner.RunnerOutcomeUnknown as exc:
+            raise UncertainSideEffect(_RECONCILE_JOB) from exc
+        except GenerationError as exc:
+            raise RetryableJobError(str(exc)) from exc
+
+    generated = context.run_effect(
+        "provider-generation", ask_provider, release_on_error=True
+    )
     context.checkpoint(stage="provider_completed")
     result = persist_generation(
         context.store,
@@ -203,10 +213,12 @@ def handle_regenerate(context: JobContext, payload: dict) -> dict:
             result = runner.run_task(
                 provider=provider, task="generate", article_md=prompt, api_key=api_key
             )
+        except runner.RunnerOutcomeUnknown as exc:
+            raise UncertainSideEffect(_RECONCILE_JOB) from exc
         except runner.RunnerUnavailable as exc:
             raise RetryableJobError(str(exc)) from exc
         if result.get("exit_code", 1) != 0:
-            error = (result.get("stderr") or result.get("stdout") or "unknown error")[:500]
+            error = redact_text(result.get("stderr") or result.get("stdout") or "unknown error")[:500]
             raise RetryableJobError(f"Regeneration failed: {error}")
         return result.get("stdout", "")
 
@@ -294,10 +306,13 @@ def handle_chat_turn(context: JobContext, payload: dict) -> dict:
     revision_id = payload.get("article_revision_id")
     if not session_id or not revision_id:
         raise PermanentJobError("Chat turn job payload is incomplete")
-    agent_chat.run_turn(
-        user_id=context.user_id,
-        session_id=session_id,
-        article_revision_id=revision_id,
+    context.run_effect(
+        "provider-chat-turn",
+        lambda: agent_chat.run_turn(
+            user_id=context.user_id,
+            session_id=session_id,
+            article_revision_id=revision_id,
+        ),
     )
     session = context.store.get_agent_session(context.user_id, session_id)
     if session is None:
